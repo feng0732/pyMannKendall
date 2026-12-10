@@ -20,7 +20,7 @@ def NoTrend2dData():
 @pytest.fixture
 def TrendData():
     # Generate random 360 trendy data with approx. slope 1 
-    TrendData = np.arange(360).astype(np.float) + np.random.rand(360)/10**13
+    TrendData = np.arange(360).astype(float) + np.random.rand(360)/10**13
     return TrendData
 
 @pytest.fixture
@@ -422,3 +422,141 @@ def test_partial_test(NoTrend2dData,arbitrary_2d_data):
     assert result.var_s == 23740.695506142725
     assert result.slope == -0.5634920634920635
     assert result.intercept == 471.9761904761905
+
+# ---------------------------------------------------------------------------
+# Tests for Sen's slope with explicit observation times (irregular sampling)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def irregular_linear_data():
+    # exactly linear record x = a + b*t sampled at irregular times
+    a = 100.0
+    b = 0.5
+    t = np.array([0.0, 0.5, 1.7, 2.2, 5.9, 8.4, 11.1, 15.6, 19.0, 23.3,
+                  27.8, 31.2, 36.5, 40.1, 44.7, 49.9])
+    x = a + b * t
+    return x, t, a, b
+
+
+def test_sens_slope_with_time_linear(irregular_linear_data):
+    # slope and intercept of a linear record must be recovered to within 1e-12
+    x, t, a, b = irregular_linear_data
+    result = mk.sens_slope(x, t)
+    assert abs(result.slope - b) <= 1e-12 * abs(b)
+    assert abs(result.intercept - a) <= 1e-12 * abs(a)
+
+
+def test_sens_slope_with_time_matches_equally_spaced():
+    # with equally spaced times step 1, explicit times reproduce the classic result
+    x = np.array([3.0, 1.0, 4.0, 1.5, 5.9, 2.6, 5.3, 5.8, 9.7, 9.3])
+    classic = mk.sens_slope(x)
+    explicit = mk.sens_slope(x, np.arange(len(x), dtype=float))
+    assert classic.slope == explicit.slope
+    assert classic.intercept == explicit.intercept
+
+
+def test_sens_slope_backward_compatible(arbitrary_1d_data):
+    # calls without observation times are unchanged
+    result = mk.sens_slope(arbitrary_1d_data)
+    assert result.slope == -0.006369426751592357
+    assert result.intercept == 96.15286624203821
+
+
+def test_sens_slope_time_unit_conversion(irregular_linear_data):
+    # expressing the same times in another unit rescales the slope by the
+    # same factor and leaves the intercept unchanged
+    x, t, a, b = irregular_linear_data
+    seconds_per_day = 86400.0
+    res_day = mk.sens_slope(x, t)                       # t in days
+    res_sec = mk.sens_slope(x, t * seconds_per_day)     # t in seconds
+    np.testing.assert_allclose(res_sec.slope, res_day.slope / seconds_per_day,
+                               rtol=1e-12)
+    np.testing.assert_allclose(res_sec.intercept, res_day.intercept, rtol=1e-12)
+
+
+def test_sens_slope_with_time_missing_values(irregular_linear_data):
+    # observations with missing value or missing time are excluded pairwise:
+    # the result equals the complete-case result
+    x, t, a, b = irregular_linear_data
+    x_miss = x.copy()
+    t_miss = t.copy()
+    x_miss[2] = np.nan
+    t_miss[5] = np.nan
+    keep = np.ones(len(x), dtype=bool)
+    keep[[2, 5]] = False
+    expected = mk.sens_slope(x[keep], t[keep])
+    result = mk.sens_slope(x_miss, t_miss)
+    assert result.slope == expected.slope
+    assert result.intercept == expected.intercept
+    assert abs(result.slope - b) <= 1e-12 * abs(b)
+    assert abs(result.intercept - a) <= 1e-12 * abs(a)
+
+
+def test_sens_slope_with_time_simultaneous_observations():
+    # multiple observations at the same time contribute no pairwise slope
+    # (their zero time difference pair is excluded) but still count towards
+    # the intercept
+    t = np.array([0.0, 1.0, 2.0, 2.0, 3.0, 4.0])
+    x = 10.0 + t.copy()
+    x[3] = 12.4  # a second, different measurement at t = 2
+    result = mk.sens_slope(x, t)
+    # the undefined 0/0 pair between the two t = 2 observations is excluded;
+    # the median of the remaining pairwise slopes is exactly 1
+    assert result.slope == 1.0
+    # intercept uses the medians over all valid observations
+    assert result.intercept == np.median(x) - np.median(t) * result.slope
+
+
+def test_sens_slope_with_time_all_simultaneous_raises():
+    # no pair of distinct times -> slope undefined
+    with pytest.raises(ValueError):
+        mk.sens_slope([1.0, 2.0, 3.0], [5.0, 5.0, 5.0])
+
+
+def test_sens_slope_with_time_length_mismatch_raises():
+    with pytest.raises(ValueError):
+        mk.sens_slope([1.0, 2.0, 3.0], [0.0, 1.0])
+
+
+def test_sens_slope_with_datetime64():
+    # datetime64 times are converted to nanoseconds since epoch
+    days = np.array([0, 3, 7, 14, 30, 61])
+    t = np.array('2020-01-01', dtype='datetime64[D]') + days.astype('timedelta64[D]')
+    x = 2.0 + 3.0 * days  # slope 3 per day
+    result = mk.sens_slope(x, t)
+    np.testing.assert_allclose(result.slope, 3.0 / 86400e9, rtol=1e-12)
+    # intercept is the line value at the epoch (1970-01-01)
+    t0_ns = (np.array('2020-01-01', dtype='datetime64[ns]').astype(float))
+    np.testing.assert_allclose(result.intercept, 2.0 - 3.0 / 86400e9 * t0_ns,
+                               rtol=1e-12)
+
+
+def test_original_test_with_time(irregular_linear_data, arbitrary_1d_data):
+    x, t, a, b = irregular_linear_data
+    result = mk.original_test(x, t=t)
+    assert abs(result.slope - b) <= 1e-12 * abs(b)
+    assert abs(result.intercept - a) <= 1e-12 * abs(a)
+
+    # test statistics do not depend on the time spacing
+    t_arb = np.cumsum(np.random.rand(len(arbitrary_1d_data)))
+    with_time = mk.original_test(arbitrary_1d_data, t=t_arb)
+    without_time = mk.original_test(arbitrary_1d_data)
+    assert with_time.s == without_time.s
+    assert with_time.var_s == without_time.var_s
+    assert with_time.z == without_time.z
+    assert with_time.p == without_time.p
+    # but slope/intercept now follow the physical time span
+    expected = mk.sens_slope(arbitrary_1d_data, t_arb)
+    assert with_time.slope == expected.slope
+    assert with_time.intercept == expected.intercept
+
+
+def test_modification_tests_with_time(irregular_linear_data):
+    x, t, a, b = irregular_linear_data
+    for func in (mk.hamed_rao_modification_test,
+                 mk.yue_wang_modification_test,
+                 mk.pre_whitening_modification_test,
+                 mk.trend_free_pre_whitening_modification_test):
+        result = func(x, t=t)
+        assert abs(result.slope - b) <= 1e-12 * abs(b)
+        assert abs(result.intercept - a) <= 1e-12 * abs(a)

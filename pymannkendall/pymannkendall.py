@@ -35,6 +35,29 @@ def __preprocessing(x):
     return x, c
 
 	
+# Observation Times Preprocessing
+def __time_processing(t, n):
+    t = np.asarray(t)
+
+    if np.issubdtype(t.dtype, np.datetime64):
+        # convert to nanoseconds since epoch (1970-01-01T00:00:00) so that
+        # time differences can be computed; missing times (NaT) become NaN
+        nat = np.isnat(t)
+        t = t.astype('datetime64[ns]').astype(float)
+        t[nat] = np.nan
+
+    else:
+        t = t.astype(float)
+
+    if t.ndim == 2 and t.shape[1] == 1:
+        t = t.flatten()
+
+    if t.ndim != 1 or len(t) != n:
+        raise ValueError('Observation times `t` must be one dimensional and have the same length as `x`.')
+
+    return t
+
+
 # Missing Values Analysis
 def __missing_values_analysis(x, method = 'skip'):
     if method.lower() == 'skip':
@@ -45,8 +68,16 @@ def __missing_values_analysis(x, method = 'skip'):
             x = x[~np.isnan(x).any(axis=1)]
     
     n = len(x)
-    
+
     return x, n
+
+
+# Missing Values Analysis including observation times (complete-case:
+# an observation is used only when both its value and its time are valid)
+def __missing_values_analysis_with_time(x, t):
+    keep = ~np.isnan(x) & ~np.isnan(t)
+
+    return x[keep], t[keep]
 
 	
 # ACF Calculation
@@ -148,24 +179,48 @@ def __K(x,z):
 
 	
 # Original Sens Estimator
-def __sens_estimator(x):
+def __sens_estimator(x, t = None):
     idx = 0
     n = len(x)
     d = np.ones(int(n*(n-1)/2))
 
-    for i in range(n-1):
-        j = np.arange(i+1,n)
-        d[idx : idx + len(j)] = (x[j] - x[i]) / (j - i)
-        idx = idx + len(j)
-        
+    if t is None:
+        for i in range(n-1):
+            j = np.arange(i+1,n)
+            d[idx : idx + len(j)] = (x[j] - x[i]) / (j - i)
+            idx = idx + len(j)
+
+    else:
+        # pairs with zero time difference yield NaN or +-inf here; they are
+        # excluded below, so the warnings are expected
+        with np.errstate(divide='ignore', invalid='ignore'):
+            for i in range(n-1):
+                j = np.arange(i+1,n)
+                d[idx : idx + len(j)] = (x[j] - x[i]) / (t[j] - t[i])
+                idx = idx + len(j)
+
+        # pairs with missing values (NaN) or with identical observation times
+        # (zero time difference, yielding NaN or +-inf) carry no slope
+        # information and are excluded
+        d = d[np.isfinite(d)]
+
     return d
 
 
-def sens_slope(x):
+def sens_slope(x, t = None):
     """
     This method proposed by Theil (1950) and Sen (1968) to estimate the magnitude of the monotonic trend. Intercept calculated using Conover, W.J. (1980) method.
     Input:
         x:   a one dimensional vector (list, numpy array or pandas series) data
+        t:   a one dimensional vector (list, numpy array or pandas series) with the observation times of `x` (optional).
+             It can be numeric (any time unit) or a numpy datetime64 vector (converted to nanoseconds since
+             1970-01-01T00:00:00). When `t` is given, the slope is expressed in units of `x` per unit of `t`
+             (rescaling `t` rescales the slope accordingly and leaves the intercept unchanged), and the
+             intercept is the value of the Kendall-Theil Robust Line at t = 0. Observations with a missing
+             value or a missing time are excluded pairwise; multiple observations at the same time do not
+             contribute a pairwise slope (their time difference is zero) but still count towards the
+             intercept. When `t` is not given, the data are assumed equally spaced (one time unit per
+             observation), reproducing the classical result.
     Output:
         slope: Theil-Sen estimator/slope
         intercept: intercept of Kendall-Theil Robust Line
@@ -175,14 +230,29 @@ def sens_slope(x):
 	  >>> import pymannkendall as mk
       >>> x = np.random.rand(120)
       >>> slope,intercept = mk.sens_slope(x)
+      >>> t = np.cumsum(np.random.rand(120))  # irregular observation times
+      >>> slope,intercept = mk.sens_slope(x, t)
     """
     res = namedtuple('Sens_Slope_Test', ['slope','intercept'])
     x, c = __preprocessing(x)
 #     x, n = __missing_values_analysis(x, method = 'skip')
-    n = len(x)
-    slope = np.nanmedian(__sens_estimator(x))
-    intercept = np.nanmedian(x) - np.median(np.arange(n)[~np.isnan(x.flatten())]) * slope  # or median(x) - (n-1)/2 *slope
-    
+
+    if t is None:
+        n = len(x)
+        slope = np.nanmedian(__sens_estimator(x))
+        intercept = np.nanmedian(x) - np.median(np.arange(n)[~np.isnan(x.flatten())]) * slope  # or median(x) - (n-1)/2 *slope
+
+    else:
+        t = __time_processing(t, len(x))
+        d = __sens_estimator(x, t)
+
+        if d.size == 0:
+            raise ValueError('Sen slope is undefined: `x` does not contain at least two valid observations at distinct times.')
+
+        slope = np.median(d)
+        valid = ~np.isnan(x.flatten()) & ~np.isnan(t)
+        intercept = np.median(x[valid]) - np.median(t[valid]) * slope
+
     return res(slope, intercept)
 
 
@@ -224,12 +294,15 @@ def seasonal_sens_slope(x_old, period=12):
     return res(slope, intercept)
 
 	
-def original_test(x_old, alpha = 0.05):
+def original_test(x_old, alpha = 0.05, t = None):
     """
     This function checks the Mann-Kendall (MK) test (Mann 1945, Kendall 1975, Gilbert 1987).
     Input:
         x: a vector (list, numpy array or pandas series) data
         alpha: significance level (0.05 default)
+        t: a vector (list, numpy array or pandas series) with the observation times of `x` (optional, see
+           `sens_slope`). It only affects the estimated slope and intercept; the Mann-Kendall test
+           statistics are based on the order of the observations and do not depend on the time spacing.
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
         h: True (if trend is present) or False (if trend is absence)
@@ -257,17 +330,19 @@ def original_test(x_old, alpha = 0.05):
     
     z = __z_score(s, var_s)
     p, h, trend = __p_value(z, alpha)
-    slope, intercept = sens_slope(x_old)
+    slope, intercept = sens_slope(x_old, t)
 
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
-def hamed_rao_modification_test(x_old, alpha = 0.05, lag=None):
+def hamed_rao_modification_test(x_old, alpha = 0.05, lag=None, t=None):
     """
     This function checks the Modified Mann-Kendall (MK) test using Hamed and Rao (1998) method.
     Input:
         x: a vector (list, numpy array or pandas series) data
         alpha: significance level (0.05 default)
         lag: No. of First Significant Lags (default None, You can use 3 for considering first 3 lags, which also proposed by Hamed and Rao(1998))
+        t: a vector (list, numpy array or pandas series) with the observation times of `x` (optional, see
+           `sens_slope`). It is used for the slope/intercept estimation and for the detrending.
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
         h: True (if trend is present) or False (if trend is absence)
@@ -287,8 +362,14 @@ def hamed_rao_modification_test(x_old, alpha = 0.05, lag=None):
     """
     res = namedtuple('Modified_Mann_Kendall_Test_Hamed_Rao_Approach', ['trend', 'h', 'p', 'z', 'Tau', 's', 'var_s', 'slope', 'intercept'])
     x, c = __preprocessing(x_old)
-    x, n = __missing_values_analysis(x, method = 'skip')
-    
+
+    if t is None:
+        x, n = __missing_values_analysis(x, method = 'skip')
+        t_valid = None
+    else:
+        x, t_valid = __missing_values_analysis_with_time(x, __time_processing(t, len(x)))
+        n = len(x)
+
     s = __mk_score(x, n)
     var_s = __variance_s(x, n)
     Tau = s/(.5*n*(n-1))
@@ -301,8 +382,12 @@ def hamed_rao_modification_test(x_old, alpha = 0.05, lag=None):
         
     # detrending
     # x_detrend = x - np.multiply(range(1,n+1), np.median(x))
-    slope, intercept = sens_slope(x_old)
-    x_detrend = x - np.arange(1,n+1) * slope
+    slope, intercept = sens_slope(x_old, t)
+
+    if t_valid is None:
+        x_detrend = x - np.arange(1,n+1) * slope
+    else:
+        x_detrend = x - (t_valid - t_valid[0]) * slope
     I = rankdata(x_detrend)
     
     # account for autocorrelation
@@ -326,12 +411,14 @@ def hamed_rao_modification_test(x_old, alpha = 0.05, lag=None):
         
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
-def yue_wang_modification_test(x_old, alpha = 0.05, lag=None):
+def yue_wang_modification_test(x_old, alpha = 0.05, lag=None, t=None):
     """
     Input: This function checks the Modified Mann-Kendall (MK) test using Yue and Wang (2004) method.
         x: a vector (list, numpy array or pandas series) data
         alpha: significance level (0.05 default)
         lag: No. of First Significant Lags (default None, You can use 1 for considering first 1 lags, which also proposed by Yue and Wang (2004))
+        t: a vector (list, numpy array or pandas series) with the observation times of `x` (optional, see
+           `sens_slope`). It is used for the slope/intercept estimation and for the detrending.
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
         h: True (if trend is present) or False (if trend is absence)
@@ -351,8 +438,14 @@ def yue_wang_modification_test(x_old, alpha = 0.05, lag=None):
     """
     res = namedtuple('Modified_Mann_Kendall_Test_Yue_Wang_Approach', ['trend', 'h', 'p', 'z', 'Tau', 's', 'var_s', 'slope', 'intercept'])
     x, c = __preprocessing(x_old)
-    x, n = __missing_values_analysis(x, method = 'skip')
-    
+
+    if t is None:
+        x, n = __missing_values_analysis(x, method = 'skip')
+        t_valid = None
+    else:
+        x, t_valid = __missing_values_analysis_with_time(x, __time_processing(t, len(x)))
+        n = len(x)
+
     s = __mk_score(x, n)
     var_s = __variance_s(x, n)
     Tau = s/(.5*n*(n-1))
@@ -364,9 +457,13 @@ def yue_wang_modification_test(x_old, alpha = 0.05, lag=None):
         lag = lag + 1
 
     # detrending
-    slope, intercept = sens_slope(x_old)
-    x_detrend = x - np.arange(1,n+1) * slope
-    
+    slope, intercept = sens_slope(x_old, t)
+
+    if t_valid is None:
+        x_detrend = x - np.arange(1,n+1) * slope
+    else:
+        x_detrend = x - (t_valid - t_valid[0]) * slope
+
     # account for autocorrelation
     acf_1 = __acf(x_detrend, nlags=lag-1)
     idx = np.arange(1,lag)
@@ -380,12 +477,14 @@ def yue_wang_modification_test(x_old, alpha = 0.05, lag=None):
 
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
-def pre_whitening_modification_test(x_old, alpha = 0.05):
+def pre_whitening_modification_test(x_old, alpha = 0.05, t = None):
     """
     This function checks the Modified Mann-Kendall (MK) test using Pre-Whitening method proposed by Yue and Wang (2002).
     Input:
         x: a vector (list, numpy array or pandas series) data
         alpha: significance level (0.05 default)
+        t: a vector (list, numpy array or pandas series) with the observation times of `x` (optional, see
+           `sens_slope`). It only affects the estimated slope and intercept.
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
         h: True (if trend is present) or False (if trend is absence)
@@ -420,16 +519,18 @@ def pre_whitening_modification_test(x_old, alpha = 0.05):
     
     z = __z_score(s, var_s)
     p, h, trend = __p_value(z, alpha)
-    slope, intercept = sens_slope(x_old)
-    
+    slope, intercept = sens_slope(x_old, t)
+
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
-def trend_free_pre_whitening_modification_test(x_old, alpha = 0.05):
+def trend_free_pre_whitening_modification_test(x_old, alpha = 0.05, t = None):
     """
     This function checks the Modified Mann-Kendall (MK) test using the trend-free Pre-Whitening method proposed by Yue and Wang (2002).
     Input:
         x: a vector (list, numpy array or pandas series) data
         alpha: significance level (0.05 default)
+        t: a vector (list, numpy array or pandas series) with the observation times of `x` (optional, see
+           `sens_slope`). It is used for the slope/intercept estimation and for the detrending.
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
         h: True (if trend is present) or False (if trend is absence)
@@ -447,14 +548,24 @@ def trend_free_pre_whitening_modification_test(x_old, alpha = 0.05):
       >>> trend,h,p,z,tau,s,var_s,slope,intercept = mk.trend_free_pre_whitening_modification_test(x,0.05)
     """
     res = namedtuple('Modified_Mann_Kendall_Test_Trend_Free_PreWhitening_Approach', ['trend', 'h', 'p', 'z', 'Tau', 's', 'var_s', 'slope', 'intercept'])
-    
+
     x, c = __preprocessing(x_old)
-    x, n = __missing_values_analysis(x, method = 'skip')
-    
+
+    if t is None:
+        x, n = __missing_values_analysis(x, method = 'skip')
+        t_valid = None
+    else:
+        x, t_valid = __missing_values_analysis_with_time(x, __time_processing(t, len(x)))
+        n = len(x)
+
     # detrending
-    slope, intercept = sens_slope(x_old)
-    x_detrend = x - np.arange(1,n+1) * slope
-    
+    slope, intercept = sens_slope(x_old, t)
+
+    if t_valid is None:
+        x_detrend = x - np.arange(1,n+1) * slope
+    else:
+        x_detrend = x - (t_valid - t_valid[0]) * slope
+
     # PreWhitening
     acf_1 = __acf(x_detrend, nlags=1)[1]
     a = range(0, n-1)
@@ -462,7 +573,12 @@ def trend_free_pre_whitening_modification_test(x_old, alpha = 0.05):
     x = x_detrend[b] - x_detrend[a]*acf_1
 
     n = len(x)
-    x = x + np.arange(1,n+1) * slope
+
+    if t_valid is None:
+        x = x + np.arange(1,n+1) * slope
+    else:
+        t_valid = t_valid[1:]
+        x = x + (t_valid - t_valid[0]) * slope
     
     s = __mk_score(x, n)
     var_s = __variance_s(x, n)
@@ -470,8 +586,8 @@ def trend_free_pre_whitening_modification_test(x_old, alpha = 0.05):
     
     z = __z_score(s, var_s)
     p, h, trend = __p_value(z, alpha)
-    slope, intercept = sens_slope(x_old)
-    
+    slope, intercept = sens_slope(x_old, t)
+
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
 

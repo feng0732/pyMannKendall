@@ -53,6 +53,7 @@ All Mann-Kendall test functions have almost similar input parameters. Those are:
 - **alpha**: significance level (0.05 is the default)
 - **lag**: No. of First Significant Lags (Only available in hamed_rao_modification_test and yue_wang_modification_test)
 - **period**: seasonal cycle. For monthly data it is 12, weekly data it is 52 (Only available in seasonal tests)
+- **t**: a vector (list, numpy array or pandas series) with the observation times of `x` (optional; available in sens_slope, original_test, hamed_rao_modification_test, yue_wang_modification_test, pre_whitening_modification_test and trend_free_pre_whitening_modification_test)
 
 And all Mann-Kendall tests return a named tuple which contained:
 
@@ -67,6 +68,21 @@ And all Mann-Kendall tests return a named tuple which contained:
 - **intercept**: intercept of Kendall-Theil Robust Line, for seasonal test, full period cycle consider as unit time step
 
 sen's slope function required data vector. seasonal sen's slope also has optional input period, which by the default value is 12. Both sen's slope function return only slope value.
+
+### Observation times for irregularly sampled data
+
+By default the data are assumed to be equally spaced in time (one time unit per observation), so the slope is expressed per time step. For irregularly sampled records you can pass the observation times `t` (numeric, in any time unit, or a numpy `datetime64` vector, which is converted to nanoseconds since 1970-01-01T00:00:00) to `sens_slope` and to the non-seasonal test functions:
+
+```python
+import numpy as np
+import pymannkendall as mk
+
+t = np.array([0.0, 1.7, 2.2, 5.9, 8.4, 15.6, 23.3])  # irregular times, e.g. in days
+x = np.array([100.0, 100.85, 101.1, 102.95, 104.2, 107.8, 111.65])
+slope, intercept = mk.sens_slope(x, t)   # slope in units of x per day
+```
+
+The slope is then expressed in units of `x` per unit of `t` (expressing `t` in another time unit rescales the slope by the same factor and leaves the intercept unchanged), and the intercept is the value of the Kendall-Theil Robust Line at `t = 0`. Observations with a missing value or a missing time are excluded pairwise; multiple observations at the same time contribute no pairwise slope (their time difference is zero) but still count towards the intercept. When `t` is not given, the results are identical to previous versions.
 
 ## Dependencies
 
