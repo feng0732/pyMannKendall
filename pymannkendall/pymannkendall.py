@@ -595,11 +595,117 @@ def regional_test(x_old, alpha = 0.05):
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 
 
+# Missing-data aware covariance of the summed Mann-Kendall scores for the
+# Correlated Multivariate MK test (Libiseller and Grimvall (2002)).
+#
+# Input X is a (n_years, c) matrix: rows are ordered annual time steps and
+# columns are stations (or correlated series).  Missing observations are NaN.
+#
+# The sparse-missing extension follows the same LG statistic but uses every
+# observation that actually exists:
+#   * the station score S_i and its variance Gamma[i, i] are computed from
+#     ALL valid observations of station i (in chronological order), so the
+#     trend information in years missing at other stations is retained;
+#   * the cross-covariance Gamma[i, j] (the inter-station correlation term)
+#     is estimated ONLY from the years in which both stations are observed,
+#     i.e. the actual pairwise overlap, evaluating the original LG rank/K
+#     formula on that overlap subset with its own overlap length.
+#
+# The returned Gamma is the covariance matrix of the vector of station scores;
+# the variance of the summed score is np.sum(Gamma).
+def __correlated_multivariate_gamma(x):
+    x = np.asarray(x, dtype=float)
+
+    if x.ndim == 1:
+        x = x.reshape(-1, 1)
+
+    if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] == 0:
+        raise ValueError('Insufficient information to estimate the correlated '
+                         'multivariate Mann-Kendall test: x must be a non-empty '
+                         '2-D matrix with annual records as rows and stations '
+                         'as columns.')
+
+    n_years, c = x.shape
+
+    valid_mask = [~np.isnan(x[:, i]) for i in range(c)]
+    valid_series = [x[valid_mask[i], i] for i in range(c)]
+    n_valid = [int(series.size) for series in valid_series]
+
+    # Each station must contain enough observations to form at least one
+    # Mann-Kendall comparison; otherwise its score/variance are not estimable.
+    for i in range(c):
+        if n_valid[i] < 2:
+            raise ValueError(
+                'Insufficient information to estimate the correlated '
+                'multivariate Mann-Kendall test: station/column %d has only '
+                '%d valid observation(s), but at least 2 valid observations '
+                'per station are required so that its Mann-Kendall score and '
+                'variance can be estimated.' % (i, n_valid[i]))
+
+    s_total = 0
+    denom = 0
+    for i in range(c):
+        n = n_valid[i]
+        s_total = s_total + __mk_score(valid_series[i], n)
+        denom = denom + (0.5 * n * (n - 1))
+
+    Gamma = np.zeros((c, c), dtype=float)
+
+    # Diagonal: variance of each station's own score.  The LG rank form used
+    # by the original implementation is algebraically the tie-corrected
+    # Mann-Kendall variance and is evaluated on all valid observations.
+    for i in range(c):
+        xi = valid_series[i]
+        n = n_valid[i]
+
+        k = __K(xi, xi)
+        ri = __R(xi)
+        Gamma[i, i] = (k + 4 * np.sum(ri * ri) - n * (n + 1) ** 2) / 3
+
+    # Off-diagonal: inter-station covariance from the common (overlap) years
+    # only.  The overlap arrays stay in chronological (row) order.
+    for i in range(1, c):
+        for j in range(i):
+            overlap = valid_mask[i] & valid_mask[j]
+            n_overlap = int(np.count_nonzero(overlap))
+
+            if n_overlap < 2:
+                raise ValueError(
+                    'Insufficient information to estimate the correlated '
+                    'multivariate Mann-Kendall test: stations/columns %d and '
+                    '%d share only %d common year(s). The inter-station '
+                    'correlation must be estimated from years observed at '
+                    'both stations and requires at least 2 overlapping '
+                    'years; the test is not estimable for this input.'
+                    % (j, i, n_overlap))
+
+            xi = x[overlap, i]
+            xj = x[overlap, j]
+
+            k = __K(xi, xj)
+            ri = __R(xi)
+            rj = __R(xj)
+            Gamma[i, j] = (k + 4 * np.sum(ri * rj)
+                           - n_overlap * (n_overlap + 1) ** 2) / 3
+            Gamma[j, i] = Gamma[i, j]
+
+    var_s = float(np.sum(Gamma))
+
+    return s_total, denom, Gamma, var_s, n_valid
+
+
 def correlated_multivariate_test(x_old, alpha = 0.05):
     """
     This function checks the Correlated Multivariate Mann-Kendall (MK) test (Libiseller and Grimvall (2002)).
+
+    Sparse missing records (NaN) are supported: each station's Mann-Kendall
+    score and variance use all of its valid annual observations, while the
+    covariance/correlation between each pair of stations is computed from the
+    years common to that pair.  The test raises ValueError when the available
+    observations are insufficient to estimate it (a station with fewer than 2
+    valid observations, or a station pair with fewer than 2 common years).
     Input:
-        x:   a matrix of data
+        x:   a matrix of data (rows = ordered annual time steps, columns = stations)
         alpha: significance level (0.05 default)
     Output:
         trend: tells the trend (increasing, decreasing or no trend)
@@ -620,40 +726,38 @@ def correlated_multivariate_test(x_old, alpha = 0.05):
     """
     res = namedtuple('Correlated_Multivariate_Mann_Kendall_Test', ['trend', 'h', 'p', 'z', 'Tau', 's', 'var_s', 'slope', 'intercept'])
     x, c = __preprocessing(x_old)
-    x, n = __missing_values_analysis(x, method = 'skip')
-    
-    s = 0
-    denom = 0
-    
-    for i in range(c):
-        s = s + __mk_score(x[:,i], n)
-        denom = denom + (.5*n*(n-1))
- 
-    Tau = s/denom
 
-    Gamma = np.ones([c,c])
+    # Normalise to a 2-D (n_years, c) matrix; __preprocessing flattens
+    # one-dimensional / single-column inputs to a vector.
+    if getattr(x, 'ndim', 1) == 1:
+        x = np.asarray(x_old, dtype=float).reshape(-1, 1)
+        c = 1
+    else:
+        x = np.asarray(x, dtype=float)
+        c = x.shape[1]
 
-    for i in range(1,c):
-        for j in range(i):
-            k = __K(x[:,i], x[:,j])
-            ri = __R(x[:,i])
-            rj = __R(x[:,j])
-            Gamma[i,j] = (k + 4 * np.sum(ri * rj) - n*(n+1)**2)/3
-            Gamma[j,i] = Gamma[i,j]
+    s, denom, Gamma, var_s, n_valid = __correlated_multivariate_gamma(x)
 
-    for i in range(c):
-        k = __K(x[:,i], x[:,i])
-        ri = __R(x[:,i])
-        rj = __R(x[:,i])
-        Gamma[i,i] = (k + 4 * np.sum(ri * rj) - n*(n+1)**2)/3
-    
-    
-    var_s = np.sum(Gamma)
-    
-    z = s / np.sqrt(var_s)
+    Tau = s / denom
+
+    if var_s > 0 and np.isfinite(var_s):
+        z = s / np.sqrt(var_s)
+    elif s == 0:
+        # Degenerate case (e.g. every value tied/constant): zero score and
+        # zero variance.  Follow the __z_score convention for a zero score:
+        # z = 0, p = 1 and 'no trend', instead of NaN or a division error.
+        z = 0
+    else:
+        raise ValueError('The correlated multivariate Mann-Kendall test is '
+                         'not estimable: the variance of the summed scores is '
+                         'non-positive (%r) for a non-zero score (%r).'
+                         % (var_s, s))
 
     p, h, trend = __p_value(z, alpha)
-    slope, intercept = seasonal_sens_slope(x_old, period=c)
+    # Use the normalised 2-D float matrix so array-like inputs (e.g. lists)
+    # are accepted as well; for ndarray inputs this is the same data the
+    # original call received.
+    slope, intercept = seasonal_sens_slope(x, period=c)
 
     return res(trend, h, p, z, Tau, s, var_s, slope, intercept)
 

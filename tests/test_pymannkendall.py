@@ -20,7 +20,7 @@ def NoTrend2dData():
 @pytest.fixture
 def TrendData():
     # Generate random 360 trendy data with approx. slope 1 
-    TrendData = np.arange(360).astype(np.float) + np.random.rand(360)/10**13
+    TrendData = np.arange(360).astype(float) + np.random.rand(360)/10**13
     return TrendData
 
 @pytest.fixture
@@ -364,14 +364,18 @@ def test_correlated_multivariate_test(NoTrend2dData,arbitrary_2d_data):
     assert NoTrendRes.slope == 0.0
     
     # check with arbitrary data
+    # Sparse missingness is handled pairwise: each station's score uses all
+    # of its valid records (77 per column here) and the cross-covariance uses
+    # the years common to the two stations, so the values differ from the
+    # old complete-case-on-all-columns numbers.
     result = mk.correlated_multivariate_test(arbitrary_2d_data)
     assert result.trend == 'no trend'
     assert result.h == False
-    assert result.p == 0.05777683185903615
-    assert result.z == -1.8973873659119118
-    assert result.Tau == -0.05868196964087375
-    assert result.s == -317.0
-    assert result.var_s == 27913.000000000007
+    np.testing.assert_allclose(result.p, 0.06839367935284746, atol=1e-9)
+    np.testing.assert_allclose(result.z, -1.8224041896294043, atol=1e-9)
+    np.testing.assert_allclose(result.Tau, -0.06185919343814081, atol=1e-12)
+    assert result.s == -362.0
+    np.testing.assert_allclose(result.var_s, 39457.333333333336, atol=1e-6)
     assert result.slope == -0.680446465481604
     
 def test_correlated_seasonal_test(NoTrendData, TrendData, arbitrary_1d_data):
@@ -391,14 +395,17 @@ def test_correlated_seasonal_test(NoTrendData, TrendData, arbitrary_1d_data):
     assert TrendRes.s == 5220.0
     
     # check with arbitrary data
+    # The correlated seasonal test delegates to the missing-aware correlated
+    # multivariate test; each season-column keeps all its valid records and
+    # cross-season covariance uses the common years.
     result = mk.correlated_seasonal_test(arbitrary_1d_data, period=12)
     assert result.trend == 'no trend'
     assert result.h == False
-    assert result.p == 0.06032641537423844
-    assert result.z == -1.878400366918792
-    assert result.Tau == -0.10054347826086957
-    assert result.s == -333.0
-    assert result.var_s == 31427.666666666664
+    np.testing.assert_allclose(result.p, 0.08466488600962596, atol=1e-9)
+    np.testing.assert_allclose(result.z, -1.7242380040516874, atol=1e-9)
+    np.testing.assert_allclose(result.Tau, -0.0794979079497908, atol=1e-12)
+    assert result.s == -399.0
+    np.testing.assert_allclose(result.var_s, 53549.0, atol=1e-6)
     
 def test_partial_test(NoTrend2dData,arbitrary_2d_data):
     # check with no trend data
