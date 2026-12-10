@@ -45,6 +45,8 @@ Mann-Kendall Test is a powerful trend test, so several others modified Mann-Kend
 
 13.	**Seasonal Theil-Sen's Slope Estimator (*seasonal_sens_slope*):** This method proposed by *Hipel (1994)* to estimate the magnitude of the monotonic trend, when data has seasonal effects. Intercept is calculate using *Conover, W.J. (1980)* method.
 
+14.	**Tie-Rank-Corrected Stratified Trend Effect Size (*tie_corrected_stratified_effect*):** When a seasonal series contains many identical observations (heavy ties, e.g. long runs of zeroes or rounded measurements), the ordinary pooled Kendall `Tau = sum(C-D) / sum(C+D+T)` is diluted by the tied pairs and understates the trend strength that is actually distinguishable within each season. This estimator counts, for every season/stratum, the concordant (`C`), discordant (`D`) and tied (`T`) pairs and reports the comparison-weighted stratified effect `theta = sum(C-D) / sum(C+D)` (a pooled Goodman-Kruskal gamma / tie-excluded Kendall coefficient), together with per-season effects and the exact count table. Ties no longer dilute the effect; time reversal only changes its sign; asynchronous missing values are handled per season after position-based alignment; and when no comparable pair exists the effect is `NaN` with `estimable=False`. The companion **\*seasonal_tie_corrected_test\*** returns the original nine seasonal MK fields (identical statistics and significance conclusion) plus the same tie-corrected diagnostics. The estimator is also available under the aliases `seasonal_tie_corrected_tau`, `tie_corrected_seasonal_tau`, `stratified_seasonal_tau`, `seasonal_gamma`, `seasonal_tau_b`, `seasonal_effect_size`, etc.
+
 ## Function details:
 
 All Mann-Kendall test functions have almost similar input parameters. Those are:
@@ -67,6 +69,54 @@ And all Mann-Kendall tests return a named tuple which contained:
 - **intercept**: intercept of Kendall-Theil Robust Line, for seasonal test, full period cycle consider as unit time step
 
 sen's slope function required data vector. seasonal sen's slope also has optional input period, which by the default value is 12. Both sen's slope function return only slope value.
+
+## Tie-rank-corrected stratified effect size
+
+The seasonal MK `Tau` is a pooled **tau-a**: its denominator counts every
+pair, including pairs of equal observations (`T`). With heavy ties the tied
+pairs dilute the effect towards zero even when every non-tied comparison
+agrees. `tie_corrected_stratified_effect` instead normalizes by the number of
+**actually effective comparisons** per season:
+
+```
+theta = sum_s (C_s - D_s) / sum_s (C_s + D_s)
+```
+
+where `C_s`, `D_s` are the concordant/discordant pair counts and `T_s` the
+tied pairs inside season `s`. The result lies in `[-1, 1]`; it is the
+effective-comparison-weighted mean of the per-season effects
+`theta_s = (C_s - D_s) / (C_s + D_s)`. All counts are exact integers and the
+ratio is evaluated in double precision (error far below `1e-12`).
+
+```python
+import numpy as np
+import pymannkendall as mk
+
+# 2 seasons x 3 years; 2 of the 6 pairs are ties.
+x = np.array([1., 10., 2., 10., 2., 20.])
+
+r = mk.tie_corrected_stratified_effect(x, period=2)
+r.effect            # 1.0  (every comparable pair is concordant)
+r.tau_a             # 0.6666666666666666  (legacy pooled Tau, diluted by ties)
+r.season_effects    # array([1., 1.])      (per-season tie-corrected effects)
+r.season_counts     # [[n, C, D, T, effective, P], ...] per season
+r.estimable          # True
+
+# Sign symmetry under time reversal (complete periodic grid):
+r_rev = mk.tie_corrected_stratified_effect(x[::-1], period=2)
+r_rev.effect        # -1.0
+
+# No comparable information -> explicitly non-estimable:
+mk.tie_corrected_stratified_effect(np.ones(360), period=12).effect   # nan
+```
+
+Inputs accept the same 1-D periodic vector plus `period` as `seasonal_test`, a
+2-D `(years, seasons)` matrix, or a ragged list of one array per season.
+Missing values are removed inside each season only after the seasonal grid is
+aligned by position, so asynchronous gaps never change season membership.
+Use `seasonal_tie_corrected_test(x, period=12, alpha=0.05)` to obtain the
+unchanged nine-field seasonal MK result (`trend, h, p, z, Tau, s, var_s,
+slope, intercept`) together with the new effect and its diagnostics.
 
 ## Dependencies
 
